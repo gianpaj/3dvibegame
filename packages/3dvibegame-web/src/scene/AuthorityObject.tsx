@@ -11,13 +11,13 @@ interface Props {
 }
 
 export function AuthorityObject({ object, selected, onSelect }: Props) {
-  const group = useMemo(
+  const { group, bounds } = useMemo(
     () =>
       createAuthorityObject({
         object,
         selected,
         resolveAnchor: () => null,
-      }).group,
+      }),
     // Parent keys on state/version/selected to force remount on meaningful changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
@@ -32,14 +32,12 @@ export function AuthorityObject({ object, selected, onSelect }: Props) {
   // transform, so it remounts (re-registering a fresh box) whenever the object
   // moves, scales, or changes version. Unregister on unmount/archive.
   useEffect(() => {
-    // The box is computed from the rendered group once it is mounted in the scene.
     const key = `${object.object_id}@v${object.version}`;
-    const box = new THREE.Box3().setFromObject(group);
-    if (!box.isEmpty()) {
-      collisionRegistry.register(key, box);
+    if (!bounds.isEmpty()) {
+      collisionRegistry.register(key, bounds);
     }
     return () => collisionRegistry.unregister(key);
-  }, [group, object.object_id, object.version]);
+  }, [bounds, object.object_id, object.version]);
 
   return (
     <primitive

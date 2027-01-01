@@ -71,10 +71,9 @@ async function capture(request: PageCaptureRequest): Promise<PageCaptureResult> 
       grace_remaining_seconds: 0,
     };
     // Relative placements resolve against the origin, as in the live scene.
-    const { group } = createAuthorityObject({ object, selected: false, resolveAnchor: () => null });
+    const { group, bounds: box } = createAuthorityObject({ object, selected: false, resolveAnchor: () => null });
     scene.add(group);
 
-    const box = new THREE.Box3().setFromObject(group);
     if (box.isEmpty()) return { ok: false, error: "rendered object has empty bounds" };
     const bounds = { min: box.min.toArray() as Vec3, max: box.max.toArray() as Vec3 };
     const size = box.getSize(new THREE.Vector3());

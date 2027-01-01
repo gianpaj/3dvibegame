@@ -1,21 +1,25 @@
 import type { AuthorityObject, BuilderPart } from "@3dvibegame/scene-authority-ts";
 import * as THREE from "three";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 
 interface AuthorityObjectConfig {
   object: AuthorityObject;
   selected?: boolean;
+  batchParts?: boolean;
   resolveAnchor(referenceId?: string | null): THREE.Vector3 | null;
 }
 
 export function createAuthorityObject({
   object,
   selected = false,
+  batchParts = true,
   resolveAnchor,
 }: AuthorityObjectConfig) {
   const group = new THREE.Group();
   group.name = object.object_id;
   group.userData.objectId = object.object_id;
   const focusAccumulator = new THREE.Vector3();
+  const bounds = new THREE.Box3();
 
   object.builder_spec.instances.forEach((instance) => {
     const instanceGroup = new THREE.Group();
@@ -29,7 +33,7 @@ export function createAuthorityObject({
     instanceGroup.rotation.set(...object.transform.rotation);
     instanceGroup.scale.set(...object.transform.scale);
 
-    object.builder_spec.parts.forEach((part, partIndex) => {
+    const meshes = object.builder_spec.parts.map((part, partIndex) => {
       const partMesh = createPartMesh(part, partIndex, object.state);
       partMesh.position.copy(resolvePartPosition(object.builder_spec.parts, part, partIndex));
       if (part.local_rotation) {
@@ -39,12 +43,16 @@ export function createAuthorityObject({
         partMesh.scale.set(...part.local_scale);
       }
       instanceGroup.add(partMesh);
+      return partMesh;
     });
+
+    // Rotating a single enclosing box can inflate collision bounds across gaps.
+    bounds.expandByObject(instanceGroup);
+    if (batchParts) batchOpaqueParts(instanceGroup, meshes);
 
     group.add(instanceGroup);
     focusAccumulator.add(instanceGroup.position);
   });
-  const bounds = new THREE.Box3().setFromObject(group);
   const focusPoint =
     !bounds.isEmpty()
       ? bounds.getCenter(new THREE.Vector3()).setY(
@@ -53,27 +61,66 @@ export function createAuthorityObject({
       : object.builder_spec.instances.length > 0
         ? focusAccumulator.multiplyScalar(1 / object.builder_spec.instances.length)
         : new THREE.Vector3();
-  const ringMetrics = measureRingMetrics(group);
+  const ringMetrics = measureRingMetrics(bounds);
 
+  let ring;
   if (selected && object.state === "public") {
-    const selectionRing = createSelectionRing(ringMetrics.radius);
-    selectionRing.position.set(focusPoint.x, ringMetrics.y, focusPoint.z);
-    group.add(selectionRing);
+    ring = createSelectionRing(ringMetrics.radius);
+  } else if (object.state === "grace" || object.state === "edit_locked") {
+    ring = createStateRing(object.state, ringMetrics.radius);
+  } else if (object.state === "archived") {
+    ring = createArchiveRing(ringMetrics.radius);
   }
 
-  if (object.state === "grace" || object.state === "edit_locked") {
-    const stateRing = createStateRing(object.state, ringMetrics.radius);
-    stateRing.position.set(focusPoint.x, ringMetrics.y, focusPoint.z);
-    group.add(stateRing);
+  if (ring) {
+    ring.position.set(focusPoint.x, ringMetrics.y, focusPoint.z);
+    group.add(ring);
+    bounds.expandByObject(ring);
   }
 
-  if (object.state === "archived") {
-    const archiveRing = createArchiveRing(ringMetrics.radius);
-    archiveRing.position.set(focusPoint.x, ringMetrics.y, focusPoint.z);
-    group.add(archiveRing);
+  return { group, focusPoint, bounds };
+}
+
+function batchOpaqueParts(
+  group: THREE.Group,
+  meshes: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>[],
+) {
+  if (meshes.length < 2) return;
+  const batches = new Map<string, typeof meshes>();
+  for (const mesh of meshes) {
+    const { roughness, metalness, emissive, emissiveIntensity } = mesh.material;
+    // Transparent parts need individual depth sorting, mirrored parts their own winding.
+    if (mesh.material.transparent || mesh.matrix.determinant() <= 0) continue;
+    const key = [roughness, metalness, ...emissive.toArray(), emissiveIntensity].join(",");
+    const batch = batches.get(key);
+    if (batch) batch.push(mesh);
+    else batches.set(key, [mesh]);
   }
 
-  return { group, focusPoint };
+  for (const batch of batches.values()) {
+    if (batch.length < 2) continue;
+    const geometries = batch.map(({ geometry, matrix, material }) => {
+      geometry.applyMatrix4(matrix);
+      const count = geometry.getAttribute("position").count;
+      // Blobs are unindexed, while boxes and columns already have indices.
+      if (!geometry.index) geometry.setIndex(Array.from({ length: count }, (_, i) => i));
+      const colors = new THREE.BufferAttribute(new Float32Array(count * 3), 3);
+      const { r, g, b } = material.color;
+      for (let i = 0; i < count; i++) colors.setXYZ(i, r, g, b);
+      geometry.setAttribute("color", colors);
+      return geometry;
+    });
+    const geometry = mergeGeometries(geometries);
+    if (!geometry) throw new Error("Incompatible object part geometries");
+    const material = batch[0].material;
+    material.color.set(0xffffff);
+    material.vertexColors = true;
+    const merged = new THREE.Mesh(geometry, material);
+    merged.castShadow = true;
+    merged.receiveShadow = true;
+    group.remove(...batch);
+    group.add(merged);
+  }
 }
 
 function resolveInstancePosition({
@@ -219,8 +266,7 @@ function createArchiveRing(radius: number) {
   return ring;
 }
 
-function measureRingMetrics(group: THREE.Group) {
-  const bounds = new THREE.Box3().setFromObject(group);
+function measureRingMetrics(bounds: THREE.Box3) {
   if (bounds.isEmpty()) {
     return {
       radius: 1.8,
