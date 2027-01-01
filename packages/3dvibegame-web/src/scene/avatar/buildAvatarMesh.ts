@@ -39,6 +39,7 @@ export function buildAvatarMesh(
 ): THREE.Group {
   const inner = createAuthorityObject({
     object: asAuthorityObject(spec),
+    batchParts: false, // Avatar tinting adjusts each part's material in HSL.
     selected: false,
     resolveAnchor: () => null,
   }).group;
